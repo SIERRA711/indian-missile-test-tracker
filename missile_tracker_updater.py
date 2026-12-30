@@ -50,6 +50,16 @@ POLL_HOURS    = 6                              # interval for --daemon mode
 PIB_RSS_MOD   = "https://www.pib.gov.in/RssMain.aspx?ModId=6&Lang=1&Regid=3&reg=3"
 PIB_RELEASE   = "https://www.pib.gov.in/PressReleasePage.aspx?PRID={prid}"
 
+# PIB's single press-release RSS feed returns only the latest 20 items across
+# *all* ministries, while hundreds of PRIDs are issued every few hours.  A
+# 6-hourly cron can therefore lose releases that roll off the RSS window before
+# the next poll.  As a backstop, each run probes a bounded window of recent PRIDs
+# around the highest known ID, in parallel, and only marks successful fetches as
+# seen (failed fetches are retried on the next run).
+SWEEP_LOOKBACK = 200     # PRIDs below the anchor to re-check (covers ~4h of slack)
+SWEEP_AHEAD    = 60      # PRIDs above the anchor to probe for brand-new releases
+SWEEP_WORKERS  = 8
+
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -300,13 +310,18 @@ def classify_service(text: str) -> str:
                          r"from\s+ins\s+\w+",
                          r"naval.*(?:fired|tested|launched) from",
                          r"indian navy seaking", r"sea king.*in529"]),
+        # DRDO is checked before Indian Army because a DRDO flight test often
+        # mentions the Indian Army's requirements or user trial later in the same
+        # release; a loose "indian army.*trial" match would otherwise mislabel
+        # the conducting agency (e.g. PRID 2356769, Pinaka LRGR).
+        ("DRDO",        [r"(?:defence research\s*(?:&|and)\s*development organisation|drdo\)?)\s+(?:conducted|carried out|successfully|flight.tested)",
+                         r"drdo\s+(?:conducted|carried out|successfully|flight.tested)",
+                         r"(?:conducted|carried out)\s+by\s+(?:drdo|defence research)",
+                         r"defence research.*(?:conducted|tested|flight)"]),
         ("Indian Army", [r"indian army.*(?:fired|test|conduct|launch|trial|evaluation)",
                          r"(?:fired|tested|launched|conducted)\s+by\s+(?:the\s+)?(?:indian army)",
                          r"user trials?\s+by\s+(?:the\s+)?(?:indian army)",
                          r"kharga corps", r"western command.*army"]),
-        ("DRDO",        [r"drdo\s+(?:conducted|carried out|successfully|flight.tested)",
-                         r"(?:conducted|carried out)\s+by\s+(?:drdo|defence research)",
-                         r"defence research.*(?:conducted|tested|flight)"]),
         ("BDL",         [r"bharat dynamics", r"\bbdl\b.*(?:test|trial|fire)"]),
     ]
     for service, patterns in conductor_patterns:
@@ -710,16 +725,63 @@ def merge_candidates():
 # MAIN LOOP
 # ─────────────────────────────────────────────────────────────
 
+def sweep_recent_prids(seen: set[str], rss_max: int = 0) -> int:
+    """Probe a bounded window of recent PRIDs missed by the 20-item RSS feed.
+
+    Only PRIDs that were fetched successfully are added to `seen`, so transient
+    failures are retried on the next run. Returns the number of new candidates.
+    """
+    anchors = [int(p) for p in seen if p.isdigit()]
+    if rss_max:
+        anchors.append(rss_max)
+    if not anchors:
+        return 0
+    anchor = max(anchors)
+    start = max(1, anchor - SWEEP_LOOKBACK)
+    end   = anchor + SWEEP_AHEAD
+    todo  = [str(p) for p in range(start, end + 1) if str(p) not in seen]
+    if not todo:
+        return 0
+
+    log(f"Sweeping recent PRIDs {start}-{end} ({len(todo)} unseen, {SWEEP_WORKERS} workers)...")
+    lock = threading.Lock()
+    new_candidates = 0
+
+    def fetch_one(prid: str):
+        return prid, process_prid(prid)
+
+    with ThreadPoolExecutor(max_workers=SWEEP_WORKERS) as pool:
+        futures = {pool.submit(fetch_one, prid): prid for prid in todo}
+        for future in as_completed(futures):
+            prid = futures[future]
+            try:
+                _, row = future.result()
+            except FetchFailed:
+                log(f"  [!] Sweep PRID {prid}: fetch failed, will retry on next run")
+                continue
+            except Exception as e:
+                log(f"  [!] Sweep PRID {prid}: unexpected error: {e} — skipping")
+                continue
+            with lock:
+                seen.add(prid)
+                if row:
+                    write_candidate(row)
+                    new_candidates += 1
+    return new_candidates
+
+
 def run_once(force_prid: str = None):
     state = load_state()
     seen  = set(state.get("seen_prids", []))
     new_candidates = 0
+    rss_max = 0
 
     if force_prid:
         entries = [{"prid": force_prid, "title": "", "published": ""}]
         seen.discard(force_prid)   # force re-process
     else:
         entries = fetch_rss_prids()
+        rss_max = max([int(e["prid"]) for e in entries if e["prid"].isdigit()] or [0])
 
     for entry in entries:
         prid = entry["prid"]
@@ -752,6 +814,9 @@ def run_once(force_prid: str = None):
             print(f"  |  Notes    : {row['notes'][:65]}...")
             print(f"  +------------------------------------------------------\n")
             new_candidates += 1
+
+    if not force_prid:
+        new_candidates += sweep_recent_prids(seen, rss_max)
 
     state["seen_prids"] = list(seen)
     state["last_run"] = datetime.now().isoformat()

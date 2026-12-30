@@ -2,8 +2,9 @@ name: Missile Tracker Updater
 
 on:
   schedule:
-    # Runs every 6 hours to catch all PRs (RSS feed maxes out at 20 entries)
-    - cron: '0 */6 * * *'
+    # Hourly + recent-PRID sweep: PIB's RSS returns only 20 items across all
+    # ministries, so a 6-hourly poll can miss releases that roll off the feed.
+    - cron: '0 * * * *'
   workflow_dispatch: # Allows manual trigger from GitHub UI
 
 jobs:
