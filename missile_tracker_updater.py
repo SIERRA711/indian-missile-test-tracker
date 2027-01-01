@@ -230,6 +230,7 @@ MISSILE_KEYWORDS = [
     r"anti-tank guided", r"anti-ship", r"surface-to-air", r"air-to-air",
     r"\bbmd\b", r"\batgm\b", r"\baam\b", r"\bashm\b", r"\balcm\b", r"\bsam\b",
     r"guided missile", r"\btorpedo\b", r"hypersonic",
+    r"glide weapon", r"glide bomb", r"guided bomb", r"range augmentation weapon",
     r"सफल परीक्षण", r"बैलिस्टिक मिसाइल", r"क्रूज़ मिसाइल", r"मिसाइल",
 ]
 
@@ -419,7 +420,11 @@ def extract_notes(text: str, max_chars: int = 220) -> str:
 
 
 def is_missile_test(title: str, body: str) -> bool:
-    combined = (title + ' ' + body).lower()
+    combined = (title + " " + body).lower()
+    # Year-end/summary press releases mention many past tests but are not a
+    # single test event; they produce bogus candidates.
+    if re.search(r"\byear[- ]end(?:er)?\s+review\b", combined):
+        return False
     return any(re.search(kw, combined) for kw in MISSILE_KEYWORDS)
 
 
